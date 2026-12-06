@@ -11,13 +11,17 @@ echo "3/6 Port SMTP (465 = SSL, 587 = STARTTLS) [465] :"; read -r SMTP_PORT; SMT
 echo "4/6 Adresse e-mail expéditrice (identifiant SMTP) :"; read -r SMTP_USER
 echo "5/6 Mot de passe de cette boîte :"; read -rs SMTP_PASS; echo
 echo "6/6 Adresse qui reçoit les récaps :"; read -r NOTIFY
-SMTP_URL=$(SMTP_USER="$SMTP_USER" SMTP_PASS="$SMTP_PASS" SMTP_HOST="$SMTP_HOST" SMTP_PORT="$SMTP_PORT" python3 -c '
+for v in CLAUDE_TOKEN SMTP_HOST SMTP_USER SMTP_PASS NOTIFY; do
+  if [ -z "${!v}" ]; then echo "❌ Une réponse est vide (${v}). Relance le script et réponds aux 6 questions."; exit 1; fi
+done
+case "${CLAUDE_TOKEN}" in sk-ant-oat*) ;; *) echo "❌ Le jeton doit commencer par sk-ant-oat (résultat de « claude setup-token »)."; exit 1;; esac
+SMTP_URL=$(SMTP_USER="${SMTP_USER}" SMTP_PASS="${SMTP_PASS}" SMTP_HOST="${SMTP_HOST}" SMTP_PORT="${SMTP_PORT}" python3 -c '
 import os, urllib.parse as u
 e = os.environ
 sch = "smtps" if e["SMTP_PORT"] == "465" else "smtp"
 print(sch + "://" + u.quote(e["SMTP_USER"], safe="") + ":" + u.quote(e["SMTP_PASS"], safe="") + "@" + e["SMTP_HOST"] + ":" + e["SMTP_PORT"])')
-echo "Envoi d'un e-mail de test à $NOTIFY…"
-if ! SMTP_URL="$SMTP_URL" NOTIFY="$NOTIFY" python3 -c '
+echo "Envoi d'un e-mail de test à ${NOTIFY}…"
+if ! SMTP_URL="${SMTP_URL}" NOTIFY="${NOTIFY}" python3 -c '
 import os,smtplib,ssl,urllib.parse as up
 from email.message import EmailMessage
 u=up.urlparse(os.environ["SMTP_URL"]); user=up.unquote(u.username); ctx=ssl.create_default_context()
@@ -30,15 +34,15 @@ m.set_content("Si tu lis ceci, les e-mails de récap fonctionnent."); s.send_mes
 fi
 echo "✅ E-mail de test envoyé. Enregistrement des secrets dans les dépôts…"
 n=0; ko=0
-for org in $ORGS; do
-  for repo in $(gh repo list "$org" --limit 500 --no-archived --json name -q '.[].name'); do
-    r="$org/$repo"
-    if printf %s "$CLAUDE_TOKEN" | gh secret set CLAUDE_CODE_OAUTH_TOKEN --repo "$r" >/dev/null 2>&1 \
-      && printf %s "$SMTP_URL" | gh secret set SMTP_URL --repo "$r" >/dev/null 2>&1 \
-      && printf %s "$NOTIFY" | gh secret set NOTIFY_EMAIL --repo "$r" >/dev/null 2>&1; then
+for org in ${ORGS}; do
+  for repo in $(gh repo list "${org}" --limit 500 --no-archived --json name -q '.[].name'); do
+    r="${org}/${repo}"
+    if printf %s "${CLAUDE_TOKEN}" | gh secret set CLAUDE_CODE_OAUTH_TOKEN --repo "${r}" >/dev/null 2>&1 \
+      && printf %s "${SMTP_URL}" | gh secret set SMTP_URL --repo "${r}" >/dev/null 2>&1 \
+      && printf %s "${NOTIFY}" | gh secret set NOTIFY_EMAIL --repo "${r}" >/dev/null 2>&1; then
       n=$((n+1)); printf "."
-    else ko=$((ko+1)); echo; echo "ÉCHEC $r"; fi
+    else ko=$((ko+1)); echo; echo "ÉCHEC ${r}"; fi
   done
 done
-echo; echo "✅ Secrets enregistrés dans $n dépôts ($ko échecs)."
+echo; echo "✅ Secrets enregistrés dans ${n} dépôts (${ko} échecs)."
 unset CLAUDE_TOKEN SMTP_PASS SMTP_URL
