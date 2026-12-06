@@ -23,7 +23,7 @@ Exclure une issue : label `no-claude`. Relancer : onglet Actions → « Claude -
 automatiques » → Run workflow → numéro d'issue.
 
 ## Secrets (par dépôt : plan Free)
-`CLAUDE_CODE_OAUTH_TOKEN` (ou `ANTHROPIC_API_KEY`), `SMTP_URL`, `NOTIFY_EMAIL`.
+`CLAUDE_CODE_OAUTH_TOKEN` (abonnement Claude, jamais de clé d'API), `SMTP_URL`, `NOTIFY_EMAIL`.
 
 ## Nouveau dépôt
 Relancer `deploy.sh` puis `ajouter-secrets.sh`.
