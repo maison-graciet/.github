@@ -15,20 +15,55 @@ on:
         required: true
 
 jobs:
-  # 1) Nouvelle issue, réponse à une question de Claude, ou relance manuelle
-  developper:
+  # 0) Qui a écrit ? Seuls les comptes ayant au moins le droit d'écriture sur le dépôt
+  #    déclenchent Claude. On interroge l'API au lieu de `author_association` : dans le
+  #    payload des Actions, un membre dont l'appartenance à l'organisation est PRIVÉE
+  #    (cas de bot-ocade-fusion et valentincharrier) n'apparaît pas comme MEMBER,
+  #    et tous les jobs étaient « skipped ».
+  autorisation:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'issues'
-        && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)
         && !contains(github.event.issue.labels.*.name, 'no-claude')) ||
       (github.event_name == 'issue_comment'
-        && !github.event.issue.pull_request
         && github.event.comment.user.type != 'Bot'
-        && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
-        && (contains(github.event.issue.labels.*.name, 'claude:question')
-          || contains(github.event.issue.labels.*.name, 'claude:bloque')
-          || contains(github.event.comment.body, '@claude')))
+        && (contains(github.event.comment.body, '@claude')
+          || (!github.event.issue.pull_request
+            && (contains(github.event.issue.labels.*.name, 'claude:question')
+              || contains(github.event.issue.labels.*.name, 'claude:bloque')))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      ok: ${{ steps.verif.outputs.ok }}
+    steps:
+      - name: Vérifier les droits de l'auteur
+        id: verif
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          AUTEUR: ${{ github.event.comment.user.login || github.event.issue.user.login || github.actor }}
+          ASSOC: ${{ github.event.comment.author_association || github.event.issue.author_association }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            # Lancement manuel : réservé par GitHub aux comptes ayant le droit d'écriture.
+            echo "Lancement manuel par $AUTEUR : autorisé."; echo "ok=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          perm=$(gh api "repos/$R/collaborators/$AUTEUR/permission" -q .permission 2>/dev/null || echo "aucune")
+          echo "Auteur : $AUTEUR · author_association (payload) : ${ASSOC:-vide} · permission sur le dépôt : $perm"
+          case "$perm" in
+            admin|maintain|write) echo "ok=true" >> "$GITHUB_OUTPUT"; echo "Autorisé." ;;
+            *) echo "ok=false" >> "$GITHUB_OUTPUT"; echo "::notice::$AUTEUR n'a pas le droit d'écriture sur $R : Claude ne traite pas cette demande." ;;
+          esac
+
+  # 1) Nouvelle issue, réponse à une question de Claude, ou relance manuelle
+  developper:
+    needs: autorisation
+    if: >-
+      needs.autorisation.outputs.ok == 'true'
+      && (github.event_name != 'issue_comment' || !github.event.issue.pull_request)
     runs-on: ubuntu-latest
     timeout-minutes: 150
     concurrency:
@@ -231,11 +266,12 @@ jobs:
 
   # 2) Mention @claude dans une PR (ex. demande de correction pendant la relecture)
   retouche-pr:
+    needs: autorisation
     if: >-
-      github.event_name == 'issue_comment'
+      needs.autorisation.outputs.ok == 'true'
+      && github.event_name == 'issue_comment'
       && github.event.issue.pull_request
       && contains(github.event.comment.body, '@claude')
-      && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
