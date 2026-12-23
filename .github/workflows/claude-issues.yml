@@ -5,7 +5,7 @@ name: Claude - issues automatiques
 
 on:
   issues:
-    types: [opened]
+    types: [opened, closed, reopened]
   issue_comment:
     types: [created]
   workflow_dispatch:
@@ -23,7 +23,7 @@ jobs:
   autorisation:
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'issues'
+      (github.event_name == 'issues' && github.event.action == 'opened'
         && !contains(github.event.issue.labels.*.name, 'no-claude')) ||
       (github.event_name == 'issue_comment'
         && github.event.comment.user.type != 'Bot'
@@ -99,6 +99,31 @@ jobs:
           gh label create "claude:bloque"      --color D93F0B --description "Claude bloqué, voir le commentaire" -R "$R" --force >/dev/null
           gh issue edit "$ISSUE" -R "$R" --add-label "claude:en-cours" >/dev/null
           for l in claude:question claude:bloque claude:pr-ouverte; do gh issue edit "$ISSUE" -R "$R" --remove-label "$l" >/dev/null 2>&1 || true; done
+
+      # MG Todo : une issue, une tâche (DEV 19). Aucun secret : GitHub signe un jeton propre à
+      # cette exécution, que MG Todo vérifie. Un échec ici n'arrête jamais le reste.
+      - name: MG Todo, tâche « en cours »
+        continue-on-error: true
+        env:
+          ETAT: en_cours
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: &script_mgtodo |
+          url="https://mcp-procedures.graciet.org/github/issue"
+          if [ -z "$ETAT" ]; then
+            ETAT=$(python3 -c 'import json,os;print({"pr":"pr_prete","question":"question"}.get(json.load(open(os.environ["RESULT_DIR"]+"/resultat.json")).get("statut"),"bloquee"))' 2>/dev/null || echo bloquee)
+          fi
+          jeton=$(curl -sS --max-time 20 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=mgtodo" | jq -r '.value // empty')
+          [ -n "$jeton" ] || { echo "::warning::MG Todo : GitHub n'a pas donné de jeton, tâche non mise à jour."; exit 0; }
+          echo "::add-mask::$jeton"
+          corps=$(gh api "repos/$REPO/issues/$ISSUE" | jq -c --arg etat "$ETAT" '{numero: .number, titre: .title, etat: $etat}')
+          code=$(curl -sS --max-time 30 --retry 2 -o "$RUNNER_TEMP/mgtodo.json" -w '%{http_code}' -X POST "$url" \
+            -H "Authorization: Bearer $jeton" -H "Content-Type: application/json" --data "$corps" || true)
+          reponse=$(head -c 300 "$RUNNER_TEMP/mgtodo.json" 2>/dev/null | tr -d '\r\n' || true)
+          case "$code" in
+            200) echo "MG Todo ($ETAT) : $reponse" ;;
+            *) echo "::warning::MG Todo n'a pas répondu comme prévu ($code) : $reponse" ;;
+          esac
 
       # Un même script pour tous les e-mails (démarrage, question, PR prête, blocage).
       # Un e-mail de démarrage qui échoue n'empêche pas Claude de travailler.
@@ -313,6 +338,15 @@ jobs:
           [ -n "$pr" ] && gh pr edit "$pr" -R "$R" --add-label "claude:pr-ouverte" >/dev/null 2>&1 || true
           echo "Label : $l"
 
+      - name: MG Todo, état de la tâche
+        if: always()
+        continue-on-error: true
+        env:
+          ETAT: ""
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: *script_mgtodo
+
       - name: Envoyer l'e-mail de fin (PR prête, question ou blocage)
         if: always()
         env:
@@ -328,6 +362,31 @@ jobs:
           EVENT: ${{ github.event_name }}
         shell: python3 {0}
         run: *script_mail
+
+  # 1 bis) Issue fermée ou rouverte : la tâche MG Todo suit. La fusion de la PR ferme l'issue
+  #        (« Closes #N ») : c'est la publication. « Fermée, non planifiée » ne termine pas la tâche.
+  suivi-mg-todo:
+    if: >-
+      github.event_name == 'issues'
+      && (github.event.action == 'reopened'
+        || (github.event.action == 'closed' && github.event.issue.state_reason == 'completed'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: mg-todo-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      issues: read
+      id-token: write
+    steps:
+      - name: MG Todo, tâche fermée ou rouverte
+        continue-on-error: true
+        env:
+          ISSUE: ${{ github.event.issue.number }}
+          ETAT: ${{ github.event.action == 'closed' && 'publiee' || 'ouverte' }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: *script_mgtodo
 
   # 2) Mention @claude dans une PR (ex. demande de correction pendant la relecture)
   retouche-pr:
