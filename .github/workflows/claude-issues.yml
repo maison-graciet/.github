@@ -100,6 +100,114 @@ jobs:
           gh issue edit "$ISSUE" -R "$R" --add-label "claude:en-cours" >/dev/null
           for l in claude:question claude:bloque claude:pr-ouverte; do gh issue edit "$ISSUE" -R "$R" --remove-label "$l" >/dev/null 2>&1 || true; done
 
+      # Un même script pour tous les e-mails (démarrage, question, PR prête, blocage).
+      # Un e-mail de démarrage qui échoue n'empêche pas Claude de travailler.
+      - name: Envoyer l'e-mail de démarrage
+        continue-on-error: true
+        env:
+          MOMENT: debut
+          SMTP_URL: ${{ secrets.SMTP_URL }}
+          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          JOB_STATUS: ${{ job.status }}
+          EVENT: ${{ github.event_name }}
+        shell: python3 {0}
+        run: &script_mail |
+          import html, json, os, smtplib, ssl, subprocess, urllib.parse
+          from email.message import EmailMessage
+
+          def gh(*args):
+              """Sortie de `gh`, ou chaîne vide si l'appel échoue (l'e-mail part quand même)."""
+              r = subprocess.run(["gh", *args], capture_output=True, text=True)
+              return r.stdout.strip() if r.returncode == 0 else ""
+
+          e = html.escape
+          moment, repo, issue = os.environ["MOMENT"], os.environ["REPO"], os.environ["ISSUE"]
+          if not os.environ.get("SMTP_URL") or not os.environ.get("NOTIFY_EMAIL"):
+              print("::warning::Secrets SMTP_URL / NOTIFY_EMAIL absents : e-mail non envoyé."); raise SystemExit(0)
+
+          issue_url = f"https://github.com/{repo}/issues/{issue}"
+          titre_issue = (os.environ.get("ISSUE_TITLE")
+                         or gh("api", f"repos/{repo}/issues/{issue}", "-q", ".title") or f"Issue #{issue}")
+
+          def bouton(url, texte):
+              return (f'<p><a href="{e(url)}" style="background:#1f6feb;color:#fff;padding:10px 16px;'
+                      f'border-radius:6px;text-decoration:none">{e(texte)}</a></p>')
+
+          titre, infos, pied = titre_issue, "", ""
+          if moment == "debut":
+              reprise = os.environ["EVENT"] != "issues"
+              sujet = f"[Claude] {'Reprend' if reprise else 'Démarre'} - {repo} - {titre}"
+              lien = issue_url
+              contenu = bouton(lien, "Voir l'issue") + (
+                  "<p>Claude reprend le travail sur cette issue.</p>" if reprise
+                  else "<p>Claude a pris cette issue en charge et commence le travail.</p>")
+              pied = "Rien à faire pour l'instant : un autre e-mail arrive à la fin, ou si Claude a une question."
+          else:
+              d = os.environ["RESULT_DIR"]
+              try:
+                  res = json.load(open(os.path.join(d, "resultat.json")))
+              except Exception:
+                  res = {"statut": "bloque" if os.environ["JOB_STATUS"] != "success" else "inconnu"}
+              statut, pr = res.get("statut"), res.get("pr_url")
+              if statut == "question":
+                  # Le texte envoyé est le commentaire posté sur l'issue, mis en forme par GitHub.
+                  try:
+                      c = [x for x in json.loads(gh("api", f"repos/{repo}/issues/{issue}/comments?per_page=100") or "[]")
+                           if x["user"]["type"] == "Bot"][-1]
+                      lien = c["html_url"]
+                      texte = gh("api", "-X", "POST", "markdown", "-f", "mode=gfm", "-f", f"context={repo}",
+                                 "-f", f"text={c['body']}") or f"<pre style='white-space:pre-wrap'>{e(c['body'])}</pre>"
+                  except Exception:
+                      lien, texte = issue_url, "<p>Les questions sont en commentaire de l'issue.</p>"
+                  sujet = f"[Claude] Question - {repo} - {titre}"
+                  contenu = texte + bouton(lien, "Répondre sur l'issue")
+                  pied = "Réponds en commentaire de l'issue (pas à cet e-mail) : Claude reprend tout seul."
+              else:
+                  try:
+                      recap = open(os.path.join(d, "recap.html"), encoding="utf-8").read()
+                  except Exception:
+                      recap = "<p>Claude n'a pas pu écrire de récap. Voir le journal d'exécution.</p>"
+                  titre = res.get("titre") or titre_issue
+                  if statut == "pr" and pr:
+                      sujet, lien = f"[Claude] PR prête à relire - {repo} - {titre}", pr
+                      contenu = bouton(pr, "Ouvrir la pull request") + recap
+                  else:
+                      sujet, lien = f"[Claude] Bloqué - {repo} - {titre}", os.environ["RUN_URL"]
+                      contenu = f'<p><a href="{e(lien)}">Voir le journal d\'exécution</a></p>' + recap
+                  infos = {"ok": "CI réussie ✅", "echec": "CI en échec ❌",
+                           "aucune": "pas de CI sur ce dépôt"}.get(res.get("ci", ""), "")
+                  pied = "Rien n'est fusionné sur la branche principale sans ta validation."
+
+          corps = f"""<div style="font-family:Arial,sans-serif;max-width:680px;line-height:1.5">
+          <p><b>{e(repo)}</b> · <a href="{issue_url}">issue #{issue}</a> · {e(titre)}<br>{infos}</p>
+          {contenu}
+          <p style="color:#666;font-size:12px">{pied}</p></div>"""
+
+          # NOTIFY_EMAIL : « a@x, b@x » → le premier en destinataire, les suivants en copie.
+          adresses = [a.strip() for a in os.environ["NOTIFY_EMAIL"].split(",") if a.strip()]
+          msg = EmailMessage()
+          msg["Subject"], msg["To"] = " ".join(sujet.split()), adresses[0]
+          if adresses[1:]:
+              msg["Cc"] = ", ".join(adresses[1:])
+          u = urllib.parse.urlparse(os.environ["SMTP_URL"])
+          user = urllib.parse.unquote(u.username or "")
+          msg["From"] = os.environ.get("SMTP_FROM") or user
+          msg.set_content(f"{sujet}\n{lien}\n\n{pied}\n")
+          msg.add_alternative(corps, subtype="html")
+          ctx = ssl.create_default_context()
+          if u.scheme == "smtps":
+              s = smtplib.SMTP_SSL(u.hostname, u.port or 465, context=ctx, timeout=60)
+          else:
+              s = smtplib.SMTP(u.hostname, u.port or 587, timeout=60); s.starttls(context=ctx)
+          s.login(user, urllib.parse.unquote(u.password or ""))
+          s.send_message(msg); s.quit()
+          print(f"E-mail envoyé ({moment}, {len(adresses)} destinataire(s)).")
+
       - name: Claude traite l'issue
         id: claude
         uses: anthropics/claude-code-action@v1
@@ -205,64 +313,21 @@ jobs:
           [ -n "$pr" ] && gh pr edit "$pr" -R "$R" --add-label "claude:pr-ouverte" >/dev/null 2>&1 || true
           echo "Label : $l"
 
-      - name: Envoyer l'e-mail de récap
+      - name: Envoyer l'e-mail de fin (PR prête, question ou blocage)
         if: always()
         env:
+          MOMENT: fin
           SMTP_URL: ${{ secrets.SMTP_URL }}
           NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
           SMTP_FROM: ${{ secrets.SMTP_FROM }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           ISSUE_TITLE: ${{ github.event.issue.title }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           JOB_STATUS: ${{ job.status }}
+          EVENT: ${{ github.event_name }}
         shell: python3 {0}
-        run: |
-          import json, os, smtplib, ssl, html, urllib.parse
-          from email.message import EmailMessage
-          d = os.environ["RESULT_DIR"]
-          try:
-              res = json.load(open(os.path.join(d, "resultat.json")))
-          except Exception:
-              res = {"statut": "bloque" if os.environ["JOB_STATUS"] != "success" else "inconnu"}
-          statut = res.get("statut")
-          if statut == "question":
-              print("Question posée sur l'issue : pas d'e-mail."); raise SystemExit(0)
-          if not os.environ.get("SMTP_URL") or not os.environ.get("NOTIFY_EMAIL"):
-              print("::warning::Secrets SMTP_URL / NOTIFY_EMAIL absents : e-mail non envoyé."); raise SystemExit(0)
-          try:
-              recap = open(os.path.join(d, "recap.html"), encoding="utf-8").read()
-          except Exception:
-              recap = "<p>Claude n'a pas pu écrire de récap. Voir le journal d'exécution.</p>"
-          repo, issue = os.environ["REPO"], os.environ["ISSUE"]
-          titre = res.get("titre") or os.environ.get("ISSUE_TITLE") or f"Issue #{issue}"
-          pr = res.get("pr_url")
-          issue_url = f"https://github.com/{repo}/issues/{issue}"
-          if statut == "pr" and pr:
-              sujet = f"[Claude] PR prête à relire - {repo} - {titre}"
-              bouton = f'<p><a href="{html.escape(pr)}" style="background:#1f6feb;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none">Ouvrir la pull request</a></p>'
-          else:
-              sujet = f"[Claude] Bloqué - {repo} - {titre}"
-              bouton = f'<p><a href="{html.escape(os.environ["RUN_URL"])}">Voir le journal d\'exécution</a></p>'
-          ci = {"ok": "CI réussie ✅", "echec": "CI en échec ❌", "aucune": "pas de CI sur ce dépôt"}.get(res.get("ci", ""), "")
-          corps = f"""<div style="font-family:Arial,sans-serif;max-width:680px;line-height:1.5">
-          <p><b>{html.escape(repo)}</b> · <a href="{issue_url}">issue #{issue}</a> · {html.escape(titre)}<br>{ci}</p>
-          {bouton}{recap}
-          <p style="color:#666;font-size:12px">Rien n'est fusionné sur la branche principale sans ta validation.</p></div>"""
-          msg = EmailMessage()
-          msg["Subject"], msg["To"] = sujet, os.environ["NOTIFY_EMAIL"]
-          u = urllib.parse.urlparse(os.environ["SMTP_URL"])
-          user = urllib.parse.unquote(u.username or "")
-          msg["From"] = os.environ.get("SMTP_FROM") or user
-          msg.set_content(f"{sujet}\n{pr or os.environ['RUN_URL']}\n")
-          msg.add_alternative(corps, subtype="html")
-          ctx = ssl.create_default_context()
-          if u.scheme == "smtps":
-              s = smtplib.SMTP_SSL(u.hostname, u.port or 465, context=ctx)
-          else:
-              s = smtplib.SMTP(u.hostname, u.port or 587); s.starttls(context=ctx)
-          s.login(user, urllib.parse.unquote(u.password or ""))
-          s.send_message(msg); s.quit()
-          print("E-mail envoyé.")
+        run: *script_mail
 
   # 2) Mention @claude dans une PR (ex. demande de correction pendant la relecture)
   retouche-pr:
